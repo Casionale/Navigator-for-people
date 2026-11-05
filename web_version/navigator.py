@@ -355,6 +355,43 @@ class NavigatorClient:
 
         return self._cached(f"members:{group_id}:{month}:{self.year}", 300, build, cache_empty=False)
 
+    def get_all_members(self, group_id, month=None):
+        """Все обучающиеся группы без обрезки на первой странице.
+
+        ``get_members`` запрашивает length=25 (иначе API не отдаёт a-поля),
+        поэтому для массовых операций добираем остальные страницы по 25.
+        Кэш не используется — нужны актуальные отметки посещаемости.
+        """
+        if month:
+            date_start, date_end = self._month_range(month)
+        else:
+            date_start = f"{self.year}-01-01 00:00:00"
+            date_end = f"{self.year}-12-31 23:59:59"
+
+        filters = json.dumps(
+            [
+                {"property": "group_id", "value": str(group_id)},
+                {"property": "academic_year_id", "value": self.year},
+                {"property": "dateStart", "value": date_start},
+                {"property": "dateEnd", "value": date_end},
+            ],
+            ensure_ascii=True,
+        )
+        out = []
+        page = 1
+        while True:
+            b = self._get(
+                "/api/attendance/members/get",
+                {"_dc": int(time.time() * 1000), "page": page,
+                 "start": (page - 1) * 25, "length": 25, "extFilters": filters},
+            )
+            chunk = self._data(b) or []
+            out.extend(chunk)
+            if len(chunk) < 25 or page >= 200:
+                break
+            page += 1
+        return out
+
     @staticmethod
     def attendance_field_key(date_str, year):
         """Ключ поля посещаемости a<YYYY>_<M>_<D> (без ведущих нулей) для даты.

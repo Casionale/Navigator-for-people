@@ -275,6 +275,7 @@
 
   // ---------------- Дашборд: лента дней с занятиями ----------------
   var TODAY_DAY = null;          // выбранная дата YYYY-MM-DD
+  var TODAY = null;              // реальная «сегодня» (с сервера)
   var WEEKDAYS = ['Вс', 'Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб'];
 
   function addDays(dateStr, n) {
@@ -300,6 +301,7 @@
   function renderDaysStrip(days, today, selected) {
     var wrap = document.getElementById('todayDays');
     if (!wrap) return;
+    TODAY = today;
     var tomorrow = addDays(today, 1);
     var strip = [today, tomorrow].concat(days.filter(function (d) { return d > tomorrow; }));
     var html = '';
@@ -343,6 +345,7 @@
       if (lbl) { lbl.textContent = res.date || date; }
       var items = res.items || [];
       if (!items.length) { body.innerHTML = '<div class="empty">Занятий нет</div>'; return; }
+      var isToday = (TODAY && date === TODAY);
       var html = '<div class="today-list">';
       items.forEach(function (it) {
         var t = (it.times || []).map(function (x) {
@@ -352,6 +355,11 @@
           '<span class="today-time">' + t + '</span>' +
           '<a href="/group/' + it.group_id + '?tab=attendance">' + esc(it.group_name || ('Группа #' + it.group_id)) + '</a>' +
           '<span class="dash-sub">' + esc(it.program || '') + (it.teacher ? (' · ' + esc(it.teacher)) : '') + '</span>' +
+          (isToday
+            ? '<button type="button" class="today-mark" data-group="' + it.group_id + '"' +
+              ' data-name="' + esc(it.group_name || ('Группа #' + it.group_id)) + '"' +
+              ' title="Отметить всех присутствующими" onclick="markAllPresent(this)">✓</button>'
+            : '') +
           '</div>';
       });
       html += '</div>';
@@ -359,6 +367,41 @@
     }).catch(function () {
       if (btn) { btn.classList.remove('spin'); btn.disabled = false; }
       body.innerHTML = '<div class="empty">Ошибка сети</div>';
+    });
+  }
+
+  // Массовая отметка: все дети группы присутствуют в выбранный (сегодняшний) день
+  function markAllPresent(btn) {
+    if (!btn || btn.disabled) return;
+    var gid = btn.getAttribute('data-group');
+    var name = btn.getAttribute('data-name') || ('Группа #' + gid);
+    var date = TODAY_DAY;
+    if (!gid || !date) return;
+    if (!confirm('Отметить ВСЕХ детей группы «' + name + '» присутствующими за ' + date + '?')) return;
+    btn.disabled = true;
+    btn.classList.add('busy');
+    btn.textContent = '…';
+    fetch('/api/group/' + gid + '/mark_all_present', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ date: date })
+    }).then(function (r) { return r.json(); }).then(function (res) {
+      btn.classList.remove('busy');
+      if (!res.ok) {
+        btn.disabled = false;
+        btn.textContent = '✓';
+        alert(res.error || 'Не удалось отметить');
+        return;
+      }
+      btn.classList.add('done');
+      btn.textContent = '✓';
+      btn.title = 'Отмечено: ' + (res.saved || 0) + ' из ' + (res.total || 0) +
+        (res.already ? (' (уже стояло: ' + res.already + ')') : '');
+    }).catch(function () {
+      btn.classList.remove('busy');
+      btn.disabled = false;
+      btn.textContent = '✓';
+      alert('Ошибка сети');
     });
   }
   var CONTACT_COOKIE = 'contactStateFilter';

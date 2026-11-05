@@ -17,6 +17,7 @@ from flask import (
     flash,
     jsonify,
     g,
+    send_from_directory,
 )
 
 from navigator import NavigatorClient, NavigatorError, NavigatorAuthError
@@ -56,6 +57,15 @@ def _no_cache(resp):
     resp.headers["Pragma"] = "no-cache"
     resp.headers["Expires"] = "0"
     return resp
+
+
+@app.route("/favicon.ico")
+def favicon():
+    """Иконка вкладки: браузеры часто запрашивают её из корня сайта."""
+    return send_from_directory(
+        os.path.join(APP_DIR, "static", "img"), "favicon.ico",
+        mimetype="image/vnd.microsoft.icon",
+    )
 
 
 def get_client():
@@ -888,6 +898,53 @@ def attendance_toggle(group_id):
     if errors:
         return jsonify({"ok": False, "error": "; ".join(errors[:3]), "saved": saved})
     return jsonify({"ok": True, "saved": saved})
+
+
+@app.route("/api/group/<int:group_id>/mark_all_present", methods=["POST"])
+@login_required
+@safe
+def api_mark_all_present(group_id):
+    """Отметить ВСЕХ обучающихся группы присутствующими за дату.
+
+    Кнопки-галочки в блоке «Занятия» на главной (только для сегодняшнего
+    дня). Детей, у которых уже стоит «посетил» (1), повторно не сохраняем —
+    экономим запросы к навигатору.
+    """
+    client = get_client()
+    data = request.get_json(silent=True) or {}
+    date = (data.get("date") or "").strip()
+    if not re.match(r"^\d{4}-\d{2}-\d{2}$", date):
+        return jsonify({"ok": False, "error": "Некорректная дата"}), 400
+
+    members = client.get_all_members(group_id)
+    key = client.attendance_field_key(date, client.year)
+    already = 0
+    saved = 0
+    errors = []
+    for m in members:
+        kid_id = m.get("kid_id")
+        if not kid_id:
+            continue
+        try:
+            cur = int(m.get(key)) if m.get(key) is not None else None
+        except (TypeError, ValueError):
+            cur = None
+        if cur == 1:
+            already += 1
+            continue
+        try:
+            client.save_attendance(date, group_id, kid_id, True)
+            saved += 1
+        except Exception as ex:
+            errors.append(str(ex))
+
+    total = saved + already + len(errors)
+    if not total:
+        return jsonify({"ok": False, "error": "В группе нет обучающихся"}), 400
+    if errors:
+        return jsonify({"ok": False, "error": "; ".join(errors[:3]),
+                        "saved": saved, "already": already, "total": total})
+    return jsonify({"ok": True, "saved": saved, "already": already, "total": total})
 
 
 @app.route("/group/<int:group_id>/save_attendance", methods=["POST"])
