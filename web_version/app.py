@@ -1,6 +1,7 @@
 """Navigator API Capturer Web — лёгкий веб интерфейс (MVP) к booking.dop29.ru."""
 
 import functools
+import io
 import os
 import json
 import re
@@ -18,7 +19,19 @@ from flask import (
     jsonify,
     g,
     send_from_directory,
+    send_file,
 )
+
+# Excel (КТП): импорт/экспорт не должен ронять приложение, если пакета нет.
+try:
+    from openpyxl import Workbook, load_workbook
+    from openpyxl.styles import Alignment, Font, PatternFill
+    from openpyxl.worksheet.datavalidation import DataValidation
+    _OPENPYXL_OK = True
+except ImportError:  # pragma: no cover
+    Workbook = load_workbook = None
+    Alignment = Font = PatternFill = DataValidation = None
+    _OPENPYXL_OK = False
 
 from navigator import NavigatorClient, NavigatorError, NavigatorAuthError
 
@@ -995,6 +1008,390 @@ def save_lesson(group_id):
     except Exception as e:
         flash(str(e), "error")
     return redirect(url_for("group_page", group_id=group_id, tab="ktp"))
+
+
+# ------------------------------------------------------------------ КТП через Excel
+KTP_FALLBACK_TYPES = [
+    {"id": "7198", "name": "Учебное"},
+    {"id": "9732", "name": "Практическая работа"},
+    {"id": "3022", "name": "Дистанционное"},
+]
+
+
+def _ktp_types(client, group_id):
+    """Типы занятий для выпадающего списка.
+
+    В навигаторе тип занятия — это «предмет» группы (eventGroupSubjects).
+    Если у группы предметов нет, используем стандартные три типа из API.
+    """
+    out = []
+    try:
+        for s in client.get_event_group_subjects(group_id) or []:
+            sid = s.get("id")
+            name = s.get("name") or s.get("theme") or s.get("title")
+            if sid is None or not name:
+                continue
+            out.append({"id": str(sid), "name": str(name).strip()})
+    except Exception:
+        out = []
+    return out or [dict(t) for t in KTP_FALLBACK_TYPES]
+
+
+def _ktp_type_name(value):
+    """Название типа из поля ``types`` занятия (список dict/строк или строка)."""
+    if not value:
+        return ""
+    first = value[0] if isinstance(value, (list, tuple)) and value else value
+    if isinstance(first, dict):
+        return str(first.get("name") or first.get("title") or first.get("id") or "")
+    return str(first)
+
+
+def _ktp_type_id(value):
+    """ID типа из поля ``types`` занятия."""
+    if not value:
+        return ""
+    first = value[0] if isinstance(value, (list, tuple)) and value else value
+    if isinstance(first, dict):
+        return str(first.get("id") or "")
+    return str(first)
+
+
+def _ktp_parse_dt(value):
+    """Дата/время из ячейки Excel или строки API."""
+    if isinstance(value, datetime.datetime):
+        return value
+    if isinstance(value, datetime.date):
+        return datetime.datetime(value.year, value.month, value.day)
+    if isinstance(value, (int, float)):
+        try:
+            return datetime.datetime(1899, 12, 30) + datetime.timedelta(days=float(value))
+        except Exception:
+            return None
+    s = str(value or "").strip()
+    if not s:
+        return None
+    for fmt in ("%d.%m.%Y %H:%M:%S", "%d.%m.%Y %H:%M", "%d.%m.%Y",
+                "%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
+        try:
+            return datetime.datetime.strptime(s, fmt)
+        except ValueError:
+            continue
+    return None
+
+
+def _academic_year_months(ref_month):
+    """12 месяцев учебного года (сентябрь → август) вокруг месяца ``ref_month``."""
+    try:
+        y, m = int(ref_month[:4]), int(ref_month[5:7])
+    except Exception:
+        today = time_now("%Y-%m")
+        y, m = int(today[:4]), int(today[5:7])
+    start_y = y if m >= 9 else y - 1
+    months = []
+    for i in range(12):
+        mm = 9 + i
+        months.append(f"{start_y + (mm - 1) // 12:04d}-{(mm - 1) % 12 + 1:02d}")
+    return months
+
+
+def _group_period_months(group, fallback_month):
+    """Месяцы от начала до конца периода группы (включительно).
+
+    Это «всё время» жизни группы: именно на этот период у неё есть занятия.
+    Если даты периода не пришли — откатываемся к учебному году.
+    """
+    ds = _ktp_parse_dt(group.get("date_start")) if isinstance(group, dict) else None
+    de = _ktp_parse_dt(group.get("date_end")) if isinstance(group, dict) else None
+    if ds and de and ds <= de:
+        months = []
+        y, m = ds.year, ds.month
+        end = (de.year, de.month)
+        guard = 0
+        while (y, m) <= end and guard < 120:
+            months.append(f"{y:04d}-{m:02d}")
+            m += 1
+            if m > 12:
+                m = 1
+                y += 1
+            guard += 1
+        if months:
+            return months
+    return _academic_year_months(fallback_month)
+
+
+def _ktp_fill_weekday_cache(data, weekdays):
+    """Проставляет кэшированные значения для формул =WEEKDAY(...).
+
+    openpyxl сохраняет формулу без значения, и часть просмотрщиков (например,
+    LibreOffice с отключённым пересчётом) показывает пустую ячейку. В исходном
+    файле кэш был — добавляем его, чтобы день недели был виден сразу.
+    Если структура файла не совпадёт, тихо возвращаем исходные байты.
+    """
+    import zipfile
+    try:
+        out = io.BytesIO()
+        with zipfile.ZipFile(io.BytesIO(data)) as zin, \
+                zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zout:
+            for item in zin.infolist():
+                payload = zin.read(item.filename)
+                if item.filename == "xl/worksheets/sheet1.xml":
+                    text = payload.decode("utf-8")
+
+                    def repl(m):
+                        val = weekdays.get(int(m.group(2)))
+                        if val is None:
+                            return m.group(0)
+                        return m.group(1) + f"<v>{val}</v>" + m.group(3)
+
+                    text = re.sub(
+                        r'(<c r="A(\d+)"[^>]*><f>WEEKDAY\(B\2,1\)</f>)<v\s*/?>(?:</v>)?(</c>)',
+                        repl, text,
+                    )
+                    payload = text.encode("utf-8")
+                zout.writestr(item, payload)
+        return out.getvalue()
+    except Exception:
+        return data
+
+
+@app.route("/group/<int:group_id>/ktp_template.xlsx")
+@login_required
+@safe
+def ktp_template(group_id):
+    """Скачать Excel-шаблон КТП: дата/время, тип (выпадающий список), тема, описание."""
+    client = get_client()
+    month = (request.args.get("month") or "").strip() or time_now("%Y-%m")
+    if not re.match(r"^\d{4}-\d{2}$", month):
+        month = time_now("%Y-%m")
+    scope = (request.args.get("scope") or "all").strip().lower()
+
+    if not _OPENPYXL_OK:
+        flash("Для Excel-шаблона на сервере не установлен openpyxl", "error")
+        return redirect(url_for("group_page", group_id=group_id, tab="ktp", month=month))
+
+    if scope == "month":
+        months = [month]
+    else:
+        # по умолчанию — все занятия группы за весь период её жизни
+        group = {}
+        try:
+            group = client.get_group(group_id) or {}
+        except Exception:
+            group = {}
+        months = _group_period_months(group, month)
+        if month not in months:
+            months = sorted(set(months) | {month})
+
+    lessons = []
+    for m in months:
+        try:
+            lessons.extend(client.get_lessons(group_id, m) or [])
+        except Exception:
+            continue
+    lessons.sort(key=lambda l: (l.get("date") or ""))
+    # на всякий случай убираем дубли по дате/времени
+    seen_dates = set()
+    uniq = []
+    for l in lessons:
+        key = (l.get("date") or "")[:19]
+        if not key or key in seen_dates:
+            continue
+        seen_dates.add(key)
+        uniq.append(l)
+    lessons = uniq
+
+    types = _ktp_types(client, group_id)
+    default_name = types[0]["name"] if types else ""
+    known = {t["name"].strip().lower(): t for t in types}
+
+    rows = []
+    for l in lessons:
+        dt = _ktp_parse_dt(l.get("date"))
+        if not dt:
+            continue
+        tname = _ktp_type_name(l.get("types")).strip()
+        if tname and tname.lower() not in known:
+            t = {"id": _ktp_type_id(l.get("types")), "name": tname}
+            types.append(t)
+            known[tname.lower()] = t
+        rows.append((dt, tname or default_name, l.get("theme") or "", l.get("description") or ""))
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Лист1"
+
+    header = ["День недели", "Дата", "Тема", "Тип", "Описание"]
+    ws.append(header)
+    head_font = Font(bold=True)
+    head_fill = PatternFill("solid", fgColor="E8EDFF")
+    for c in ws[1]:
+        c.font = head_font
+        c.fill = head_fill
+        c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+
+    wd_by_row = {}
+    for i, (dt, tname, theme, desc) in enumerate(rows, start=2):
+        weekday_cell = ws.cell(row=i, column=1, value=f"=WEEKDAY(B{i},1)")
+        weekday_cell.number_format = "dddd"   # как в оригинале: «вторник», а не 2
+        weekday_cell.alignment = Alignment(horizontal="center")
+        # Excel WEEKDAY(...,1): Вс=1 … Сб=7 (для кэша значения)
+        wd_by_row[i] = (dt.isoweekday() % 7) + 1
+        date_cell = ws.cell(row=i, column=2, value=dt)
+        date_cell.number_format = "DD.MM.YYYY HH:MM"
+        ws.cell(row=i, column=3, value=theme or None).alignment = Alignment(wrap_text=True, vertical="top")
+        ws.cell(row=i, column=4, value=tname or None).alignment = Alignment(vertical="top")
+        ws.cell(row=i, column=5, value=desc or None).alignment = Alignment(wrap_text=True, vertical="top")
+
+    ws.column_dimensions["A"].width = 14
+    ws.column_dimensions["B"].width = 18
+    ws.column_dimensions["C"].width = 55
+    ws.column_dimensions["D"].width = 24
+    ws.column_dimensions["E"].width = 90
+    ws.freeze_panes = "A2"
+
+    # скрытый лист с парами «название — id»: нужен для выпадающего списка
+    # и для обратного сопоставления при загрузке файла
+    ws_types = wb.create_sheet("types")
+    ws_types.append(["name", "id"])
+    for t in types:
+        ws_types.append([t["name"], t["id"]])
+    ws_types.column_dimensions["A"].width = 30
+    ws_types.sheet_state = "hidden"
+
+    if types and rows:
+        last = len(types) + 1
+        dv = DataValidation(
+            type="list",
+            formula1=f"types!$A$2:$A${last}",
+            allow_blank=False,
+            showErrorMessage=True,
+            showInputMessage=True,
+        )
+        dv.errorTitle = "Тип занятия"
+        dv.error = "Выберите тип из выпадающего списка"
+        dv.promptTitle = "Тип занятия"
+        dv.prompt = "Выберите тип из списка"
+        ws.add_data_validation(dv)
+        dv.add(f"D2:D{len(rows) + 1}")
+
+    bio = io.BytesIO()
+    wb.save(bio)
+    data = _ktp_fill_weekday_cache(bio.getvalue(), wd_by_row)
+    suffix = month if scope == "month" else "all"
+    fname = f"ktp_{group_id}_{suffix}.xlsx"
+    return send_file(
+        io.BytesIO(data),
+        as_attachment=True,
+        download_name=fname,
+        mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    )
+
+
+@app.route("/group/<int:group_id>/ktp_import", methods=["POST"])
+@login_required
+@safe
+def ktp_import(group_id):
+    """Заполнить КТП по Excel-файлу (темы, типы, описания)."""
+    client = get_client()
+    month = (request.form.get("month") or "").strip() or time_now("%Y-%m")
+    back = url_for("group_page", group_id=group_id, tab="ktp", month=month)
+
+    if not _OPENPYXL_OK:
+        flash("Для загрузки КТП на сервере не установлен openpyxl", "error")
+        return redirect(back)
+
+    f = request.files.get("file")
+    if not f or not (f.filename or "").strip():
+        flash("Выберите файл Excel (.xlsx)", "error")
+        return redirect(back)
+    if not f.filename.lower().endswith((".xlsx", ".xlsm")):
+        flash("Нужен файл Excel формата .xlsx", "error")
+        return redirect(back)
+
+    try:
+        wb = load_workbook(f, read_only=True, data_only=False)
+    except Exception as ex:
+        flash(f"Не удалось прочитать файл: {ex}", "error")
+        return redirect(back)
+
+    # соответствие «название типа → id»: из скрытого листа файла, затем из API
+    name_to_id = {}
+    if "types" in wb.sheetnames:
+        try:
+            for row in wb["types"].iter_rows(min_row=2, values_only=True):
+                if row and row[0] and row[1] is not None:
+                    name_to_id[str(row[0]).strip().lower()] = str(row[1]).strip()
+        except Exception:
+            pass
+    types = _ktp_types(client, group_id)
+    for t in types:
+        name_to_id.setdefault(t["name"].strip().lower(), t["id"])
+    default_id = types[0]["id"] if types else "7198"
+
+    ws = wb.active
+    saved = 0
+    skipped = 0
+    errors = []
+    first_month = None
+
+    for row in ws.iter_rows(min_row=2, values_only=True):
+        if not row:
+            continue
+        date_val = row[1] if len(row) > 1 else None
+        theme_val = row[2] if len(row) > 2 else None
+        type_val = row[3] if len(row) > 3 else None
+        desc_val = row[4] if len(row) > 4 else None
+
+        theme = str(theme_val).strip() if theme_val is not None else ""
+        if date_val in (None, "") and not theme:
+            continue
+        if date_val in (None, ""):
+            errors.append("строка без даты")
+            continue
+        dt = _ktp_parse_dt(date_val)
+        if not dt:
+            errors.append(f"неверная дата: {date_val!r}")
+            continue
+        if not theme:
+            skipped += 1
+            continue
+
+        type_id = ""
+        if type_val is None or str(type_val).strip() == "":
+            type_id = default_id
+        elif isinstance(type_val, (int, float)) and not isinstance(type_val, bool):
+            type_id = str(int(type_val))
+        else:
+            sval = str(type_val).strip()
+            if sval.isdigit():
+                type_id = sval
+            else:
+                type_id = name_to_id.get(sval.lower()) or default_id
+
+        date_str = dt.strftime("%Y-%m-%d")
+        desc = str(desc_val).strip() if desc_val is not None else ""
+        try:
+            client.save_lesson(date_str, group_id, theme, [type_id], desc)
+            saved += 1
+            if first_month is None:
+                first_month = date_str[:7]
+        except Exception as ex:
+            errors.append(f"{date_str}: {ex}")
+
+    if saved or skipped or errors:
+        msg = f"КТП загружено: сохранено {saved}"
+        if skipped:
+            msg += f", пропущено без темы {skipped}"
+        if errors:
+            msg += f", ошибок {len(errors)}"
+            msg += ". " + "; ".join(errors[:3])
+        flash(msg, "ok" if not errors else "error")
+    else:
+        flash("В файле не найдено занятий с датой и темой", "error")
+
+    return redirect(url_for("group_page", group_id=group_id, tab="ktp",
+                            month=first_month or month))
 
 
 @app.route("/group/<int:group_id>/add_day", methods=["POST"])

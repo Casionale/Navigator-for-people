@@ -96,12 +96,26 @@
 <!-- ============================ КТП ============================ -->
 {% elif tab == 'ktp' %}
 <div class="panel mb">
-  <div class="flex mb">
+  <div class="flex mb" style="flex-wrap:wrap;">
     <a class="btn btn-sm" href="{{ url_for('group_page', group_id=group['id'], tab='ktp', month=prev_month) }}">◀</a>
     <strong>{{ month_label }}</strong>
     <a class="btn btn-sm" href="{{ url_for('group_page', group_id=group['id'], tab='ktp', month=next_month) }}">▶</a>
     <span class="small muted">Строка = дата занятия по расписанию.</span>
+    <a class="btn btn-sm" href="{{ url_for('ktp_template', group_id=group['id'], month=month) }}"
+       title="Скачать Excel-шаблон со всеми занятиями группы">⬇ Шаблон КТП</a>
+    <a class="small muted" href="{{ url_for('ktp_template', group_id=group['id'], month=month, scope='month') }}"
+       title="Скачать шаблон только на выбранный месяц">только этот месяц</a>
+    <form method="post" action="{{ url_for('ktp_import', group_id=group['id']) }}" enctype="multipart/form-data"
+          style="display:inline-flex;align-items:center;margin:0;">
+      <input type="hidden" name="month" value="{{ month }}">
+      <label class="btn btn-sm btn-primary" style="margin:0;cursor:pointer;" title="Заполнить КТП по Excel-файлу">
+        ⬆ Загрузить КТП
+        <input type="file" name="file" accept=".xlsx,.xlsm" required style="display:none;"
+               onchange="if (this.files.length) this.form.submit();">
+      </label>
+    </form>
   </div>
+  <div class="small muted mb">Скачайте шаблон (все занятия группы), заполните темы и описания (тип выбирается из выпадающего списка), затем загрузите файл обратно — КТП заполнится по всем занятиям из файла.</div>
 
   <div class="attendance-grid">
     <table>
