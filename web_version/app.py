@@ -4,6 +4,7 @@ import functools
 import io
 import os
 import json
+import random
 import re
 import datetime
 import urllib.request
@@ -32,6 +33,19 @@ except ImportError:  # pragma: no cover
     Workbook = load_workbook = None
     Alignment = Font = PatternFill = DataValidation = None
     _OPENPYXL_OK = False
+
+# Word (диагностика): тоже не должен ронять приложение при отсутствии пакета.
+try:
+    from docx import Document as DocxDocument
+    from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_BREAK
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
+    from docx.shared import Inches, Pt
+    _DOCX_OK = True
+except ImportError:  # pragma: no cover
+    DocxDocument = None
+    WD_ALIGN_PARAGRAPH = WD_BREAK = OxmlElement = qn = Inches = Pt = None
+    _DOCX_OK = False
 
 from navigator import NavigatorClient, NavigatorError, NavigatorAuthError
 
@@ -643,6 +657,18 @@ def group_page(group_id):
         groups_by_program.setdefault(pn, []).append(g)
     groups_by_program = sorted(groups_by_program.items(), key=lambda kv: kv[0].lower())
 
+    # другие группы той же программы (для переноса КТП)
+    sibling_groups = []
+    try:
+        cur_event = str((group or {}).get("event_id"))
+        for g in all_groups:
+            if str(g.get("id")) == str(group_id):
+                continue
+            if str(g.get("event_id")) == cur_event:
+                sibling_groups.append(g)
+    except Exception:
+        sibling_groups = []
+
     # заявки показываем под годом набора (enroll_year), а не под годом
     # посещаемости: новые/принятые заявки регистрируются на год набора
     orders = client.get_orders(group_id=group_id, academic_year=client.enroll_year)
@@ -704,6 +730,7 @@ def group_page(group_id):
         cancel_reasons=cancel_reasons,
         deduct_reasons=deduct_reasons,
         subjects=subjects,
+        sibling_groups=sibling_groups,
         tab=tab,
         month=month,
         prev_month=prev_month,
@@ -1002,6 +1029,16 @@ def save_lesson(group_id):
     if not date or not theme:
         flash("Укажите дату и тему занятия", "error")
         return redirect(url_for("group_page", group_id=group_id, tab="ktp"))
+    # Навигатор ищет занятие по точному времени из расписания
+    if re.match(r"^\d{4}-\d{2}-\d{2}$", date):
+        try:
+            for l in client.get_lessons(group_id, date[:7]) or []:
+                ld = _ktp_parse_dt(l.get("date"))
+                if ld and ld.strftime("%Y-%m-%d") == date:
+                    date = ld.strftime("%Y-%m-%d %H:%M:%S")
+                    break
+        except Exception:
+            pass
     try:
         client.save_lesson(date, group_id, theme, types, desc)
         flash("Занятие (КТП) сохранено", "ok")
@@ -1011,30 +1048,110 @@ def save_lesson(group_id):
 
 
 # ------------------------------------------------------------------ КТП через Excel
-KTP_FALLBACK_TYPES = [
-    {"id": "7198", "name": "Учебное"},
-    {"id": "9732", "name": "Практическая работа"},
-    {"id": "3022", "name": "Дистанционное"},
+KTP_DEFAULT_TYPES = [
+    {"id": "1121", "name": "Учебное занятие"},
+    {"id": "247", "name": "Практическая работа"},
+    {"id": "3022", "name": "Дистанционное занятие"},
 ]
 
 
-def _ktp_types(client, group_id):
-    """Типы занятий для выпадающего списка.
+def _ktp_norm_name(value):
+    """Нормализация названия типа: регистр и лишние пробелы не важны."""
+    return re.sub(r"\s+", " ", str(value or "").strip()).lower()
 
-    В навигаторе тип занятия — это «предмет» группы (eventGroupSubjects).
-    Если у группы предметов нет, используем стандартные три типа из API.
-    """
-    out = []
-    try:
-        for s in client.get_event_group_subjects(group_id) or []:
-            sid = s.get("id")
-            name = s.get("name") or s.get("theme") or s.get("title")
-            if sid is None or not name:
+
+def _ktp_type_rank(name):
+    """Порядок в выпадающем списке: учебное → практическое → дистанционное."""
+    n = _ktp_norm_name(name)
+    if "учебн" in n:
+        return 0
+    if "практ" in n:
+        return 1
+    if "дистанц" in n:
+        return 2
+    return 3
+
+
+def _ktp_types_from_lessons(lessons):
+    """Уникальные типы занятий из записей КТП (id + название)."""
+    counts = {}
+    for l in lessons or []:
+        for t in l.get("types") or []:
+            if not isinstance(t, dict) or not t.get("id"):
                 continue
-            out.append({"id": str(sid), "name": str(name).strip()})
-    except Exception:
-        out = []
-    return out or [dict(t) for t in KTP_FALLBACK_TYPES]
+            name = re.sub(r"\s+", " ", str(t.get("name") or "").strip())
+            key = (str(t["id"]), name)
+            counts[key] = counts.get(key, 0) + 1
+    out = [{"id": k[0], "name": k[1] or k[0]} for k in counts]
+    out.sort(key=lambda t: (_ktp_type_rank(t["name"]), _ktp_norm_name(t["name"]), t["id"]))
+    return out
+
+
+def _ktp_complete_types(types):
+    """Дополняет список стандартными категориями (учебное/практика/дистант)."""
+    out = [dict(t) for t in types]
+    ranks = {_ktp_type_rank(t["name"]) for t in out}
+    for d in KTP_DEFAULT_TYPES:
+        r = _ktp_type_rank(d["name"])
+        if r not in ranks:
+            out.append(dict(d))
+            ranks.add(r)
+    out.sort(key=lambda t: (_ktp_type_rank(t["name"]), _ktp_norm_name(t["name"]), t["id"]))
+    return out
+
+
+def _ktp_type_options(client, group_id, lessons, month):
+    """Типы для выпадающего списка шаблона.
+
+    Берём реальные типы, которые группа уже использовала в КТП (их id и
+    названия отдаёт сам Навигатор). Если в текущем периоде КТП ещё пустое —
+    смотрим прошлый учебный год. Затем добиваем стандартными категориями,
+    чтобы всегда были доступны учебное / практическое / дистанционное.
+    """
+    types = _ktp_types_from_lessons(lessons)
+    if not types:
+        try:
+            prev = f"{int(month[:4]) - 1:04d}-{month[5:7]}"
+        except Exception:
+            prev = None
+        if prev:
+            extra = []
+            for m in _academic_year_months(prev):
+                try:
+                    extra.extend(client.get_lessons(group_id, m) or [])
+                except Exception:
+                    continue
+            types = _ktp_types_from_lessons(extra)
+    return _ktp_complete_types(types)
+
+
+def _ktp_resolve_lesson_dt(client, group_id, dt, cache):
+    """Точная дата-время занятия для сохранения КТП.
+
+    Навигатор ищет занятие по времени из расписания, поэтому ``00:00:00``
+    даёт ошибку «Нет занятий на указанное время». Если в файле есть время —
+    берём его, если только дата (старые файлы) — подставляем время занятия
+    на этот день из расписания.
+    """
+    if dt.hour or dt.minute or dt.second:
+        return dt.strftime("%Y-%m-%d %H:%M:%S")
+    month = dt.strftime("%Y-%m")
+    if month not in cache:
+        try:
+            cache[month] = client.get_lessons(group_id, month) or []
+        except Exception:
+            cache[month] = []
+    day = dt.strftime("%Y-%m-%d")
+    for l in cache[month]:
+        ld = _ktp_parse_dt(l.get("date"))
+        if ld and ld.strftime("%Y-%m-%d") == day:
+            return ld.strftime("%Y-%m-%d %H:%M:%S")
+    return day
+
+
+def _ktp_types(client, group_id):
+    """Стандартные типы (для импорта, если в файле нет скрытого листа types)."""
+    return [dict(t) for t in KTP_DEFAULT_TYPES]
 
 
 def _ktp_type_name(value):
@@ -1201,20 +1318,20 @@ def ktp_template(group_id):
         uniq.append(l)
     lessons = uniq
 
-    types = _ktp_types(client, group_id)
+    types = _ktp_type_options(client, group_id, lessons, month)
     default_name = types[0]["name"] if types else ""
-    known = {t["name"].strip().lower(): t for t in types}
+    known = {_ktp_norm_name(t["name"]): t for t in types}
 
     rows = []
     for l in lessons:
         dt = _ktp_parse_dt(l.get("date"))
         if not dt:
             continue
-        tname = _ktp_type_name(l.get("types")).strip()
-        if tname and tname.lower() not in known:
+        tname = re.sub(r"\s+", " ", _ktp_type_name(l.get("types")).strip())
+        if tname and _ktp_norm_name(tname) not in known:
             t = {"id": _ktp_type_id(l.get("types")), "name": tname}
             types.append(t)
-            known[tname.lower()] = t
+            known[_ktp_norm_name(tname)] = t
         rows.append((dt, tname or default_name, l.get("theme") or "", l.get("description") or ""))
 
     wb = Workbook()
@@ -1315,25 +1432,26 @@ def ktp_import(group_id):
         flash(f"Не удалось прочитать файл: {ex}", "error")
         return redirect(back)
 
-    # соответствие «название типа → id»: из скрытого листа файла, затем из API
+    # соответствие «название типа → id»: из скрытого листа файла, затем стандартные
     name_to_id = {}
     if "types" in wb.sheetnames:
         try:
             for row in wb["types"].iter_rows(min_row=2, values_only=True):
                 if row and row[0] and row[1] is not None:
-                    name_to_id[str(row[0]).strip().lower()] = str(row[1]).strip()
+                    name_to_id[_ktp_norm_name(row[0])] = str(row[1]).strip()
         except Exception:
             pass
     types = _ktp_types(client, group_id)
     for t in types:
-        name_to_id.setdefault(t["name"].strip().lower(), t["id"])
-    default_id = types[0]["id"] if types else "7198"
+        name_to_id.setdefault(_ktp_norm_name(t["name"]), t["id"])
+    default_id = types[0]["id"] if types else "1121"
 
     ws = wb.active
     saved = 0
     skipped = 0
     errors = []
     first_month = None
+    lessons_cache = {}
 
     for row in ws.iter_rows(min_row=2, values_only=True):
         if not row:
@@ -1367,12 +1485,13 @@ def ktp_import(group_id):
             if sval.isdigit():
                 type_id = sval
             else:
-                type_id = name_to_id.get(sval.lower()) or default_id
+                type_id = name_to_id.get(_ktp_norm_name(sval)) or default_id
 
         date_str = dt.strftime("%Y-%m-%d")
+        date_value = _ktp_resolve_lesson_dt(client, group_id, dt, lessons_cache)
         desc = str(desc_val).strip() if desc_val is not None else ""
         try:
-            client.save_lesson(date_str, group_id, theme, [type_id], desc)
+            client.save_lesson(date_value, group_id, theme, [type_id], desc)
             saved += 1
             if first_month is None:
                 first_month = date_str[:7]
@@ -1392,6 +1511,299 @@ def ktp_import(group_id):
 
     return redirect(url_for("group_page", group_id=group_id, tab="ktp",
                             month=first_month or month))
+
+
+def _ktp_collect_lessons(client, group_id, ref_month):
+    """Все занятия группы за её период, по порядку дат (без дублей)."""
+    group = {}
+    try:
+        group = client.get_group(group_id) or {}
+    except Exception:
+        group = {}
+    lessons = []
+    for m in _group_period_months(group, ref_month):
+        try:
+            lessons.extend(client.get_lessons(group_id, m) or [])
+        except Exception:
+            continue
+    lessons = [l for l in lessons if _ktp_parse_dt(l.get("date"))]
+    lessons.sort(key=lambda l: (l.get("date") or ""))
+    seen = set()
+    out = []
+    for l in lessons:
+        key = (l.get("date") or "")[:19]
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(l)
+    return out
+
+
+@app.route("/group/<int:group_id>/ktp_copy_from", methods=["POST"])
+@login_required
+@safe
+def ktp_copy_from(group_id):
+    """Перенести КТП из другой группы той же программы по порядку занятий.
+
+    Темы, типы и описания берутся из 1-го, 2-го… занятия источника и
+    записываются в 1-е, 2-е… занятие текущей группы (дни могут отличаться).
+    """
+    client = get_client()
+    month = (request.form.get("month") or "").strip() or time_now("%Y-%m")
+    back = url_for("group_page", group_id=group_id, tab="ktp", month=month)
+
+    try:
+        source_id = int(request.form.get("source_id") or 0)
+    except (TypeError, ValueError):
+        source_id = 0
+    if not source_id or source_id == group_id:
+        flash("Выберите группу-источник", "error")
+        return redirect(back)
+
+    group = client.get_group(group_id) or {}
+    event_id = str(group.get("event_id"))
+    allowed = {}
+    for g in client.get_groups() or []:
+        if str(g.get("event_id")) == event_id:
+            allowed[str(g.get("id"))] = g.get("name") or str(g.get("id"))
+    if str(source_id) not in allowed or str(source_id) == str(group_id):
+        flash("Группа-источник должна быть из той же программы", "error")
+        return redirect(back)
+
+    src = _ktp_collect_lessons(client, source_id, month)
+    dst = _ktp_collect_lessons(client, group_id, month)
+    if not src or not dst:
+        flash("Не найдены занятия для переноса", "error")
+        return redirect(back)
+
+    copied = 0
+    skipped = 0
+    errors = []
+    first_month = None
+    for s, d in zip(src, dst):
+        theme = (s.get("theme") or "").strip()
+        if not theme:
+            skipped += 1
+            continue
+        types = [str(t.get("id")) for t in (s.get("types") or [])
+                 if isinstance(t, dict) and t.get("id")]
+        if not types:
+            types = [KTP_DEFAULT_TYPES[0]["id"]]
+        desc = s.get("description") or ""
+        date_value = (d.get("date") or "")[:19]
+        try:
+            client.save_lesson(date_value, group_id, theme, types, desc)
+            copied += 1
+            if first_month is None:
+                first_month = date_value[:7]
+        except Exception as ex:
+            errors.append(f"{date_value[:10]}: {ex}")
+
+    msg = f"КТП перенесено из «{allowed[str(source_id)]}»: {copied} занятий"
+    if len(src) != len(dst):
+        msg += f" (в группах разное число занятий: {len(src)} и {len(dst)})"
+    if skipped:
+        msg += f", пропущено без темы {skipped}"
+    if errors:
+        msg += f", ошибок {len(errors)}. " + "; ".join(errors[:3])
+    flash(msg, "ok" if not errors else "error")
+    return redirect(url_for("group_page", group_id=group_id, tab="ktp",
+                            month=first_month or month))
+
+
+# ------------------------------------------------------------------ диагностика (Word)
+DIAG_CRITERIA = [
+    ["Уровень знаний и умений", "Низкий уровень", "Средний уровень", "Высокий уровень"],
+    ["Теоретические знания", "Определяются по результатам собеседования", "", ""],
+    ["Практические умения и навыки",
+     "Ребенок не смог выполнить задание без помощи педагога или работал самостоятельно, но задание выполнено не верно",
+     "Задание выполнено хорошо, но ребенок задавал вопросы в процессе выполнения",
+     "Задание выполнено самостоятельно, быстро и качественно"],
+    ["Личностные качества",
+     "Определяются в результате педагогического наблюдения в процессе выполнения задания", "", ""],
+]
+
+
+def _docx_cell_border(cell):
+    """Рамка ячейки (как в старом pomoika.py)."""
+    tc_pr = cell._element.get_or_add_tcPr()
+    for name in ("top", "left", "bottom", "right"):
+        border = tc_pr.find(qn(f"w:{name}"))
+        if border is None:
+            border = OxmlElement(f"w:{name}")
+            tc_pr.append(border)
+        border.set(qn("w:val"), "single")
+        border.set(qn("w:sz"), "4")
+        border.set(qn("w:space"), "0")
+        border.set(qn("w:color"), "000000")
+
+
+def _docx_add_table(doc, data, widths=None):
+    """Таблица с рамками; widths — ширины колонок в дюймах."""
+    table = doc.add_table(rows=len(data), cols=len(data[0]))
+    try:
+        table.autofit = False
+    except Exception:
+        pass
+    for i, row in enumerate(data):
+        for j, value in enumerate(row):
+            cell = table.cell(i, j)
+            cell.text = "" if value is None else str(value)
+            _docx_cell_border(cell)
+    for idx, col in enumerate(table.columns):
+        if widths and idx < len(widths):
+            width = Inches(widths[idx])
+        else:
+            max_length = max((len(c.text) for c in col.cells), default=1) or 1
+            width = Inches(0.15 * max_length)
+        for cell in col.cells:
+            cell.width = width
+            for p in cell.paragraphs:
+                p.paragraph_format.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    return table
+
+
+def _docx_merge(table, r1, c1, r2, c2):
+    """Объединяет ячейки, сохраняя непустое содержимое."""
+    content = None
+    for r in range(r1, r2 + 1):
+        for c in range(c1, c2 + 1):
+            text = table.cell(r, c).text.strip()
+            if text:
+                content = text
+    cell = table.cell(r1, c1)
+    cell.merge(table.cell(r2, c2))
+    if content:
+        cell.text = content
+
+
+def _docx_paragraph(doc, parts, font_size=14, alignment=None):
+    p = doc.add_paragraph()
+    for text, bold in parts:
+        run = p.add_run(text)
+        run.bold = bold
+        run.font.size = Pt(font_size)
+    if alignment == "center":
+        p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    elif alignment == "justify":
+        p.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
+    return p
+
+
+def _fio(m):
+    return " ".join(
+        str(x) for x in (m.get("kid_last_name"), m.get("kid_first_name"), m.get("kid_patro_name"))
+        if x
+    ).strip()
+
+
+@app.route("/group/<int:group_id>/diagnostics.docx")
+@login_required
+@safe
+def group_diagnostics(group_id):
+    """Скачать Word с диагностикой группы (входная/выходная).
+
+    Повторяет старый pomoika.py: таблица «№ / ФИО / уровень знаний»
+    (низкий-средний-высокий), итоги и страница с критериями оценки.
+    """
+    client = get_client()
+    kind = (request.args.get("kind") or "in").strip().lower()
+    if kind not in ("in", "out"):
+        kind = "in"
+
+    if not _DOCX_OK:
+        flash("Для диагностики на сервере не установлен python-docx", "error")
+        return redirect(url_for("group_page", group_id=group_id))
+
+    group = client.get_group(group_id) or {}
+    program = ""
+    try:
+        for g in client.get_groups() or []:
+            if str(g.get("id")) == str(group_id):
+                program = g.get("program_name") or ""
+                break
+    except Exception:
+        pass
+    if not program and group.get("event_id"):
+        try:
+            program = (client.get_program(group.get("event_id")) or {}).get("name") or ""
+        except Exception:
+            program = ""
+
+    members = []
+    for m in client.get_all_members(group_id) or []:
+        try:
+            active = int(m.get("type_active", 1)) == 1
+        except (TypeError, ValueError):
+            active = True
+        if active:
+            members.append(m)
+
+    if not members:
+        flash("В группе нет активных обучающихся", "error")
+        return redirect(url_for("group_page", group_id=group_id))
+
+    rows = []
+    low = middle = high = 0
+    for i, m in enumerate(members, start=1):
+        r = random.randint(0, 100)
+        if kind == "out":
+            level = "high" if r >= 70 else "middle"
+        else:
+            level = "middle" if r >= 70 else "low"
+        row = [i, _fio(m), "", "", ""]
+        if level == "low":
+            row[2] = "+"
+            low += 1
+        elif level == "middle":
+            row[3] = "+"
+            middle += 1
+        else:
+            row[4] = "+"
+            high += 1
+        rows.append(row)
+
+    doc = DocxDocument()
+    title_kind = "Выходная" if kind == "out" else "Входная"
+    title = re.sub(r"\s+", " ", f"{title_kind} диагностика {program} {group.get('name') or ''}").strip()
+    _docx_paragraph(doc, [(title, True)], 14, "center")
+
+    table = _docx_add_table(
+        doc,
+        [["#п/п", "ФИО обучающегося", "уровень знаний", "", ""],
+         ["", "", "низкий", "средний", "высокий"]] + rows,
+        widths=[0.55, 3.2, 1.05, 1.05, 1.05],
+    )
+    _docx_merge(table, 0, 0, 1, 0)
+    _docx_merge(table, 0, 1, 1, 1)
+    _docx_merge(table, 0, 2, 0, 4)
+
+    _docx_paragraph(doc, [(f"Итого: {low} низкий, {middle} средний, {high} высокий", False)], 14, "center")
+
+    doc.add_paragraph().add_run().add_break(WD_BREAK.PAGE)
+    _docx_paragraph(doc, [("Критерии оценки", True)], 14, "center")
+    criteria = _docx_add_table(doc, DIAG_CRITERIA, widths=[1.75, 1.65, 1.65, 1.65])
+    _docx_merge(criteria, 1, 1, 1, 3)
+    _docx_merge(criteria, 3, 1, 3, 3)
+
+    _docx_paragraph(
+        doc,
+        [("Форма определения уровня освоения программы:", True),
+         (" педагогическое наблюдение, собеседование, анализ практической работы, результат проекта.", False)],
+        14, "justify",
+    )
+
+    bio = io.BytesIO()
+    doc.save(bio)
+    bio.seek(0)
+    fname = re.sub(r'[\\/:*?"<>|]+', "", f"{title_kind} диагностика {program} {group.get('name') or ''}.docx")
+    fname = re.sub(r"\s+", " ", fname).strip()
+    return send_file(
+        bio,
+        as_attachment=True,
+        download_name=fname,
+        mimetype="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    )
 
 
 @app.route("/group/<int:group_id>/add_day", methods=["POST"])

@@ -78,7 +78,10 @@
     <button type="button" class="btn" onclick="openMembersModal()">📋 Список детей</button>
     <button type="button" class="btn" onclick="openKidSearchForGroup('{{ group['id'] }}')">➕ Добавить ребёнка (заявка)</button>
     <button type="button" class="btn" onclick="openCloseDayModal()">🗓 Закрыть день (посещ.+КТП)</button>
+    <a class="btn" href="{{ url_for('group_diagnostics', group_id=group['id'], kind='in') }}">📄 Входная диагностика</a>
+    <a class="btn" href="{{ url_for('group_diagnostics', group_id=group['id'], kind='out') }}">📄 Выходная диагностика</a>
   </div>
+  <div class="small muted mt">Диагностика скачивается в Word: таблица «№ / ФИО / уровень знаний» с итогами и критериями оценки.</div>
   <div class="small muted mt">Кнопки «Добавить ребёнка» и «Закрыть день» показывают <b>предпросмотр</b> запроса —<br>ничего в навигатор не отправляется.</div>
 </div>
 
@@ -116,6 +119,21 @@
     </form>
   </div>
   <div class="small muted mb">Скачайте шаблон (все занятия группы), заполните темы и описания (тип выбирается из выпадающего списка), затем загрузите файл обратно — КТП заполнится по всем занятиям из файла.</div>
+  {% if sibling_groups %}
+  <form method="post" action="{{ url_for('ktp_copy_from', group_id=group['id']) }}"
+        class="flex mb" style="flex-wrap:wrap;gap:6px;align-items:center;"
+        onsubmit="return confirm('Перенести темы, типы и описания из выбранной группы? Текущее КТП этой группы будет перезаписано.')">
+    <input type="hidden" name="month" value="{{ month }}">
+    <span class="small muted">Перенести КТП из:</span>
+    <select name="source_id" style="min-width:180px;">
+      {% for s in sibling_groups %}
+        <option value="{{ s['id'] }}">{{ s['name'] }}</option>
+      {% endfor %}
+    </select>
+    <button type="submit" class="btn btn-sm">⇄ Перенести КТП</button>
+    <span class="small muted">по порядку занятий (1-е → 1-е и т.д.)</span>
+  </form>
+  {% endif %}
 
   <div class="attendance-grid">
     <table>
@@ -158,9 +176,9 @@
               <option value="{{ s.get('id') }}">{{ s.get('name') or s.get('theme') or s.get('id') }}</option>
             {% endfor %}
           {% else %}
-            <option value="7198" selected>Учебное</option>
-            <option value="9732">Практическая работа</option>
-            <option value="3022">Дистанционное</option>
+            <option value="1121" selected>Учебное занятие</option>
+            <option value="247">Практическая работа</option>
+            <option value="3022">Дистанционное занятие</option>
           {% endif %}
         </select>
         {% if not subjects %}<div class="small muted">Предметы группы не заданы — используются стандартные типы.</div>{% endif %}

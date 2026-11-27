@@ -514,10 +514,22 @@ class NavigatorClient:
         return self._cached(f"lessons:{group_id}:{month}", 300, build, cache_empty=False)
 
     def save_lesson(self, date, group_id, theme, types, description=""):
-        """Создание/обновление занятия (КТП). types — список строк вида ['9732']."""
+        """Создание/обновление занятия (КТП).
+
+        ``date`` — 'YYYY-MM-DD' или полная дата со временем
+        ('YYYY-MM-DD HH:MM:SS'). Навигатор ищет занятие по точному времени,
+        поэтому время нужно передавать, если оно есть в расписании.
+        """
+        d = str(date or "").strip().replace("T", " ")
+        if len(d) == 10:
+            d = d + " 00:00:00"
+        elif len(d) == 16:
+            d = d + ":00"
+        elif len(d) > 19:
+            d = d[:19]
         payload = {
             "data": {
-                "date": f"{date} 00:00:00",
+                "date": d,
                 "group_id": str(group_id),
                 "theme": theme,
                 "types": [str(t) for t in (types or [])],
