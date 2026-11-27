@@ -78,8 +78,8 @@
     <button type="button" class="btn" onclick="openMembersModal()">📋 Список детей</button>
     <button type="button" class="btn" onclick="openKidSearchForGroup('{{ group['id'] }}')">➕ Добавить ребёнка (заявка)</button>
     <button type="button" class="btn" onclick="openCloseDayModal()">🗓 Закрыть день (посещ.+КТП)</button>
-    <a class="btn" href="{{ url_for('group_diagnostics', group_id=group['id'], kind='in') }}">📄 Входная диагностика</a>
-    <a class="btn" href="{{ url_for('group_diagnostics', group_id=group['id'], kind='out') }}">📄 Выходная диагностика</a>
+    <button type="button" class="btn" onclick="location.href='{{ url_for('group_diagnostics', group_id=group['id'], kind='in') }}'">📄 Входная диагностика</button>
+    <button type="button" class="btn" onclick="location.href='{{ url_for('group_diagnostics', group_id=group['id'], kind='out') }}'">📄 Выходная диагностика</button>
   </div>
   <div class="small muted mt">Диагностика скачивается в Word: таблица «№ / ФИО / уровень знаний» с итогами и критериями оценки.</div>
   <div class="small muted mt">Кнопки «Добавить ребёнка» и «Закрыть день» показывают <b>предпросмотр</b> запроса —<br>ничего в навигатор не отправляется.</div>
@@ -664,6 +664,42 @@
   var GROUP_ID = {{ group['id'] }};
   var ATT_MONTH = {{ month|tojson }};
   var OP_KID = null;
+
+  // Массовая отметка: все дети присутствовали за все дни занятий группы
+  function markAllAttendance(btn) {
+    if (!btn || btn.disabled) return;
+    if (!confirm('Отметить ВСЕХ детей присутствующими за ВСЕ дни занятий группы (все месяцы)?\n\nЗаписей может быть много, операция займёт время.')) return;
+    var original = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = '✓ Запуск…';
+    fetch('/group/' + GROUP_ID + '/attendance_bulk_start', { method: 'POST' })
+      .then(function (r) { return r.json(); })
+      .then(function (res) {
+        if (!res.ok) { alert(res.error || 'Не удалось запустить'); btn.disabled = false; btn.textContent = original; return; }
+        if (!res.total) { alert('Все дети уже отмечены за все дни'); btn.disabled = false; btn.textContent = original; return; }
+        function poll() {
+          fetch('/group/' + GROUP_ID + '/attendance_bulk_status?job=' + encodeURIComponent(res.job))
+            .then(function (r) { return r.json(); })
+            .then(function (st) {
+              if (!st.ok) { alert(st.error || 'Ошибка'); btn.disabled = false; btn.textContent = original; return; }
+              btn.textContent = '✓ ' + (st.done || 0) + ' / ' + (st.total || res.total);
+              if (st.state === 'done') {
+                btn.disabled = false;
+                btn.textContent = original;
+                if (st.errors) {
+                  alert('Отмечено ' + st.saved + ' из ' + st.total + ', ошибок: ' + st.errors + (st.error ? ('\n' + st.error) : ''));
+                }
+                location.reload();
+                return;
+              }
+              setTimeout(poll, 1000);
+            })
+            .catch(function () { setTimeout(poll, 1500); });
+        }
+        poll();
+      })
+      .catch(function () { btn.disabled = false; btn.textContent = original; alert('Ошибка сети'); });
+  }
   function openMembersModal() {
     document.getElementById('membersModal').style.display = 'flex';
     document.getElementById('membersBody').innerHTML = '<div class="empty">Загрузка…</div>';

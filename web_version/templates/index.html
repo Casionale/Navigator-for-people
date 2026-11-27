@@ -114,8 +114,10 @@
                 </td>
                 <td>{{ g.get('age_from') or '—' }}–{{ g.get('age_to') or '—' }}</td>
                 <td>
-                  <a class="btn btn-sm" href="{{ url_for('group_page', group_id=g['id'], tab='attendance') }}">Посещаемость</a>
-                  <button type="button" class="btn btn-sm contact-btn" data-group="{{ g['id'] }}" data-name="{{ g['name'] }}">Получить контакт. данные</button>
+                  <div class="btn-row">
+                    <a class="btn btn-sm" href="{{ url_for('group_page', group_id=g['id'], tab='attendance') }}">Посещаемость</a>
+                    <button type="button" class="btn btn-sm contact-btn" data-group="{{ g['id'] }}" data-name="{{ g['name'] }}">Получить контакт. данные</button>
+                  </div>
                 </td>
               </tr>
               {% endfor %}
@@ -211,7 +213,7 @@
     <div id="reportGroupFilter" class="report-group-filter" style="display:none;">
       <div class="report-group-head">
         <span class="small muted">Выберите группы для отчёта:</span>
-        <span>
+        <span class="btn-row">
           <button type="button" class="btn btn-sm" onclick="selectAllReportGroups(true)">Все</button>
           <button type="button" class="btn btn-sm" onclick="selectAllReportGroups(false)">Нет</button>
         </span>

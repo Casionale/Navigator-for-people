@@ -499,6 +499,8 @@ th.day-toggle:hover .day-del, .day-del:hover { opacity: 1; }
 .quick .qact { display: block; width: 100%; text-align: left; padding: 9px 10px; border-radius: var(--radius-sm); background: var(--panel2); border: 1px solid var(--border); margin-bottom: 6px; font-size: 13px; }
 .quick .qact:hover { background: var(--accent-soft); border-color: var(--accent); }
 .quick .qact.active { background: var(--accent-soft); color: var(--accent); border-color: var(--accent); }
+.quick .cell .btn { margin: 0 6px 6px 0; }
+.btn-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
 
 .group-select { width: 100%; margin-bottom: 8px; }
 .empty { color: var(--muted); text-align: center; padding: 30px; }

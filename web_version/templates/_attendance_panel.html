@@ -5,6 +5,9 @@
     <a class="btn btn-sm" href="{{ url_for('group_page', group_id=group['id'], tab='attendance', month=next_month) }}">▶</a>
     <button type="button" class="btn btn-sm" onclick="openAddDayModal()">➕ Добавить день</button>
     <button type="button" class="btn btn-sm" onclick="hardRefresh(this)" title="Сбросить серверный кэш и обновить данные">↻ Обновить</button>
+    <button type="button" class="btn btn-sm btn-primary" id="markAllAttendanceBtn"
+            onclick="markAllAttendance(this)"
+            title="Отметить всех детей присутствующими за все дни занятий группы">✓ Отметить всех</button>
     <span class="small muted">Клик по ячейке — проставить/снять ✓. Клик по шапке дня — всем ученикам. ✕ в шапке — отменить/удалить день.</span>
   </div>
   <div class="flex mb small">

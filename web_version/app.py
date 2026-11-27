@@ -7,6 +7,8 @@ import json
 import random
 import re
 import datetime
+import threading
+import time
 import urllib.request
 import urllib.error
 from flask import (
@@ -1011,6 +1013,135 @@ def save_attendance(group_id):
     flash(f"Посещаемость за {date} сохранена: {saved} записей"
           + (f", ошибок: {errors}" if errors else ""), "ok" if not errors else "error")
     return redirect(url_for("group_page", group_id=group_id, tab="attendance", month=month))
+
+
+# ---- массовая отметка посещаемости за все дни занятий группы
+_att_bulk_jobs = {}
+
+
+def _att_bulk_dates(client, group_id, month):
+    """Все дни занятий группы за её период (без отменённых)."""
+    group = {}
+    try:
+        group = client.get_group(group_id) or {}
+    except Exception:
+        group = {}
+    dates = []
+    for m in _group_period_months(group, month):
+        try:
+            days = client.get_dates(group_id, m) or []
+        except Exception:
+            continue
+        for d in days:
+            dd = (d.get("date") or "")[:10]
+            if not dd or _dash_day_cancelled(d):
+                continue
+            if dd not in dates:
+                dates.append(dd)
+    dates.sort()
+    return dates
+
+
+def _att_bulk_worker(job_id):
+    job = _att_bulk_jobs.get(job_id)
+    if not job:
+        return
+    client = job.get("client")
+    group_id = job.get("group_id")
+    for date, kid_id in job.get("pairs") or []:
+        try:
+            client.save_attendance(date, group_id, kid_id, True)
+            job["saved"] += 1
+        except Exception as ex:
+            job["errors"] += 1
+            job["error"] = str(ex)
+        job["done"] += 1
+    job["state"] = "done"
+    job.pop("pairs", None)
+    job.pop("client", None)
+
+
+@app.route("/group/<int:group_id>/attendance_bulk_start", methods=["POST"])
+@login_required
+@safe
+def attendance_bulk_start(group_id):
+    """Фоновая отметка «все присутствовали» за все дни занятий группы."""
+    client = get_client()
+    month = (request.form.get("month") or request.args.get("month") or "").strip() or time_now("%Y-%m")
+
+    dates = _att_bulk_dates(client, group_id, month)
+    if not dates:
+        return jsonify({"ok": False, "error": "В расписании группы нет дней занятий"}), 400
+
+    members = []
+    for m in client.get_all_members(group_id) or []:
+        try:
+            active = int(m.get("type_active", 1)) == 1
+        except (TypeError, ValueError):
+            active = True
+        if active and m.get("kid_id"):
+            members.append(m)
+    if not members:
+        return jsonify({"ok": False, "error": "В группе нет активных обучающихся"}), 400
+
+    pairs = []
+    for date in dates:
+        key = client.attendance_field_key(date, client.year)
+        for m in members:
+            try:
+                already = int(m.get(key)) == 1 if m.get(key) is not None else False
+            except (TypeError, ValueError):
+                already = False
+            if not already:
+                pairs.append((date, m.get("kid_id")))
+
+    if not pairs:
+        return jsonify({"ok": True, "job": None, "total": 0})
+
+    now = time.time()
+    for k in [k for k, v in _att_bulk_jobs.items()
+              if v.get("state") == "done" and now - v.get("ts", now) > 900]:
+        _att_bulk_jobs.pop(k, None)
+
+    job_id = os.urandom(8).hex()
+    _att_bulk_jobs[job_id] = {
+        "client": client,
+        "group_id": group_id,
+        "pairs": pairs,
+        "total": len(pairs),
+        "done": 0,
+        "saved": 0,
+        "errors": 0,
+        "error": "",
+        "state": "running",
+        "ts": now,
+    }
+    threading.Thread(target=_att_bulk_worker, args=(job_id,), daemon=True).start()
+    return jsonify({
+        "ok": True,
+        "job": job_id,
+        "total": len(pairs),
+        "dates": len(dates),
+        "kids": len(members),
+    })
+
+
+@app.route("/group/<int:group_id>/attendance_bulk_status")
+@login_required
+@safe
+def attendance_bulk_status(group_id):
+    job = _att_bulk_jobs.get((request.args.get("job") or "").strip())
+    if not job:
+        return jsonify({"ok": False, "error": "Задача не найдена"}), 404
+    return jsonify({
+        "ok": True,
+        "state": job["state"],
+        "total": job["total"],
+        "done": job["done"],
+        "saved": job["saved"],
+        "errors": job["errors"],
+        "error": (job.get("error") or "")[:300],
+    })
 
 
 def kid_id_in(kid_id, kids):
